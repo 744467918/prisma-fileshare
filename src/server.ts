@@ -283,8 +283,8 @@ async function renderHome(url?: URL): Promise<Response> {
           <svg viewBox="0 0 24 24" fill="none" stroke="#00ff9d" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 14.899A7 7 0 1 1 15.71 8h1.79a4.5 4.5 0 0 1 2.5 8.242"/><path d="M12 12v9"/><path d="m16 16-4-4-4 4"/></svg>
         </div>
         <div class="big">[+] 把文件拖到这里，或点击选择文件</div>
-        <div class="small">支持任意类型 · 单个文件上限 1GB（建议 100MB 以内，传得更快更稳）· 上传后自动生成分享链接</div>
-        <input id="file" type="file" style="display:none">
+        <div class="small">支持任意类型 · 可多选/拖多个批量上传 · 单个文件上限 1GB（建议 100MB 以内，传得更快更稳）· 上传后自动生成分享链接</div>
+        <input id="file" type="file" multiple style="display:none">
       </div>
 
       <div class="pwrow">
@@ -353,13 +353,23 @@ async function renderHome(url?: URL): Promise<Response> {
   drop.addEventListener('click', () => input.click());
   drop.addEventListener('dragover', (e) => { e.preventDefault(); drop.classList.add('over'); });
   drop.addEventListener('dragleave', () => drop.classList.remove('over'));
-  drop.addEventListener('drop', (e) => { e.preventDefault(); drop.classList.remove('over'); if (e.dataTransfer.files[0]) upload(e.dataTransfer.files[0]); });
-  input.addEventListener('change', () => { if (input.files[0]) upload(input.files[0]); });
-  async function upload(file) {
+  drop.addEventListener('drop', (e) => { e.preventDefault(); drop.classList.remove('over'); if (e.dataTransfer.files.length) uploadMany([...e.dataTransfer.files]); });
+  input.addEventListener('change', () => { if (input.files.length) uploadMany([...input.files]); });
+  async function uploadMany(files) {
+    let ok = 0, fail = 0;
+    for (let i = 0; i < files.length; i++) {
+      pname.textContent = '> (' + (i + 1) + '/' + files.length + ') ' + files[i].name;
+      try { await upload(files[i], true); ok++; } catch (e) { fail++; }
+    }
+    progress.style.display = 'none';
+    showToast('[OK] 批量上传完成：成功 ' + ok + ' 个' + (fail ? '，失败 ' + fail + ' 个' : ''));
+    setTimeout(() => location.reload(), 800);
+  }
+  async function upload(file, batch) {
     if (file.size > 1024 * 1024 * 1024) { showToast('[ERROR] 文件超过 1GB 上限，换个小一点的'); return; }
     if (file.size > 100 * 1024 * 1024) showToast('[WARN] 文件较大，上传可能较慢，请耐心等待');
     progress.style.display = 'block';
-    pname.textContent = '> uploading ' + file.name + ' …';
+    if (!batch) pname.textContent = '> uploading ' + file.name + ' …';
     pfill.style.width = '0%';
     try {
       // 直传桶：先向服务器要临时通行证，再把文件直接传进桶，绕开平台 60 秒限制
@@ -369,12 +379,14 @@ async function renderHome(url?: URL): Promise<Response> {
       await putDirect(url, file);
       const c = await fetch('/complete', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id, name: file.name, type: file.type, size: file.size, folder: CUR_FOLDER }) });
       if (!c.ok) throw new Error('complete');
-      progress.style.display = 'none';
-      showToast('[OK] 上传成功');
-      setTimeout(() => location.reload(), 500);
+      if (!batch) {
+        progress.style.display = 'none';
+        showToast('[OK] 上传成功');
+        setTimeout(() => location.reload(), 500);
+      }
     } catch (e) {
       // 直传不行（比如桶不允许浏览器直传）就走服务器转发
-      uploadViaServer(file);
+      await uploadViaServer(file, batch);
     }
   }
   function putDirect(url, file) {
@@ -389,7 +401,8 @@ async function renderHome(url?: URL): Promise<Response> {
       xhr.send(file);
     });
   }
-  function uploadViaServer(file) {
+  function uploadViaServer(file, batch) {
+    return new Promise((resolve, reject) => {
     pfill.style.width = '0%';
     const xhr = new XMLHttpRequest();
     xhr.open('POST', '/upload');
@@ -400,18 +413,19 @@ async function renderHome(url?: URL): Promise<Response> {
       if (e.lengthComputable) pfill.style.width = Math.round(e.loaded / e.total * 100) + '%';
     };
     xhr.onload = () => {
-      progress.style.display = 'none';
       if (xhr.status === 200) {
-        showToast('[OK] 上传成功');
-        setTimeout(() => location.reload(), 500);
+        if (!batch) { progress.style.display = 'none'; showToast('[OK] 上传成功'); setTimeout(() => location.reload(), 500); }
+        resolve();
       } else {
         let msg = '[ERROR] 上传失败';
         try { msg = '[ERROR] ' + (JSON.parse(xhr.responseText).error || '上传失败'); } catch {}
-        showToast(msg);
+        if (!batch) { progress.style.display = 'none'; showToast(msg); }
+        reject(new Error(msg));
       }
     };
-    xhr.onerror = () => { progress.style.display = 'none'; showToast('[ERROR] 上传失败，检查网络后重试'); };
+    xhr.onerror = () => { if (!batch) { progress.style.display = 'none'; showToast('[ERROR] 上传失败，检查网络后重试'); } reject(new Error('net')); };
     xhr.send(file);
+    });
   }
   async function newFolder() {
     const name = document.getElementById('newfolder').value;
