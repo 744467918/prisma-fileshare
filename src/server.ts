@@ -339,6 +339,7 @@ async function renderHome(url?: URL): Promise<Response> {
       </div>
       <div class="list-title">ls ./files${curFolder ? "/" + esc(curFolder) : ""}${query ? " | grep " + esc(query) : ""} — 共 ${files.length} 个文件</div>
       ${cards}`}
+      <script type="application/json" id="page-data">${JSON.stringify({ folder: curFolder, playlist: files.filter((f) => fileKind(f.name).tag === "AUD" && !f.password).map((f) => ({ id: f.id, name: f.name })), existing: allFiles.map((f) => f.name) }).replace(/</g, "\\u003c")}</script>
       </div>
       <footer>// 知道链接的人都能上传和下载，别把网址到处公开<br>// 免费档每月下载流量 10GB，超了当月暂停、下月恢复</footer>
     </div>
@@ -368,6 +369,7 @@ async function renderHome(url?: URL): Promise<Response> {
   let CUR_FOLDER = ${JSON.stringify(curFolder)};
   let PLAYLIST = ${JSON.stringify(files.filter((f) => fileKind(f.name).tag === "AUD" && !f.password).map((f) => ({ id: f.id, name: f.name })))};
   let EXISTING = new Set(${JSON.stringify(allFiles.map((f) => f.name))});
+  // 本页切换时从新页面里读这份数据（放在 list-area 内，随列表一起换）
   const drop = document.getElementById('drop');
   const input = document.getElementById('file');
   const toast = document.getElementById('toast');
@@ -553,12 +555,11 @@ async function renderHome(url?: URL): Promise<Response> {
       const area = doc.getElementById('list-area');
       if (!area) { location.href = url; return false; }
       document.getElementById('list-area').innerHTML = area.innerHTML;
-      const m1 = html.match(/let CUR_FOLDER = ("(?:[^"\\]|\\.)*");/);
-      const m2 = html.match(/let PLAYLIST = (\[.*?\]);/);
-      const m3 = html.match(/let EXISTING = new Set\((\[.*?\])\);/);
-      if (m1) CUR_FOLDER = JSON.parse(m1[1]);
-      if (m2) PLAYLIST = JSON.parse(m2[1]);
-      if (m3) EXISTING = new Set(JSON.parse(m3[1]));
+      const dataEl = doc.getElementById('page-data');
+      if (dataEl) {
+        const d = JSON.parse(dataEl.textContent);
+        CUR_FOLDER = d.folder; PLAYLIST = d.playlist; EXISTING = new Set(d.existing);
+      }
       history.pushState(null, '', url);
     } catch (e) { location.href = url; }
     return false;
