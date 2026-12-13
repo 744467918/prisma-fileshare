@@ -105,7 +105,10 @@ async function renderHome(url?: URL): Promise<Response> {
   const allFiles = await listFiles();
   const folderRows = (await sql`SELECT name FROM folders ORDER BY name`) as { name: string }[];
   const folderNames = [...new Set([...folderRows.map((r) => r.name), ...allFiles.map((f) => f.folder).filter(Boolean)])].sort();
+  const sort = url?.searchParams.get("sort") ?? "time";
   const files = allFiles.filter((f) => (query ? f.name.toLowerCase().includes(query) : (f.folder || "") === curFolder));
+  if (sort === "name") files.sort((a, b) => a.name.localeCompare(b.name, "zh"));
+  else if (sort === "size") files.sort((a, b) => Number(b.size) - Number(a.size));
   const total = allFiles.reduce((s, f) => s + Number(f.size), 0);
   // 每个方块约 500MB，最多 20 格（约 10GB），只做视觉参考
   const blocks = Math.min(20, Math.round(total / (500 * 1024 * 1024)));
@@ -119,13 +122,16 @@ async function renderHome(url?: URL): Promise<Response> {
       const legacyPw = f.password && /^[a-f0-9]{64}$/.test(f.password);
       const pwDisplay = legacyPw ? "（旧版加密存储，看不到原文，改一次就能看了）" : (f.password ?? "");
       return `<div class="card" data-id="${f.id}" data-locked="${f.password ? "1" : "0"}">
+        <input type="checkbox" class="sel" value="${f.id}">
         <div class="tag ${k.cls}">[${k.tag}]</div>
         <div class="meta">
           <div class="fname" title="${esc(f.name)}">${esc(f.name)}</div>
           <div class="fsub">${fmtSize(Number(f.size))} · ${new Date(f.created_at).toLocaleString("zh-CN", { hour12: false })}${f.password ? " · 🔒 密码保护" : ""} <span class="pwshow" id="pw-${f.id}" style="display:none">密码：${esc(pwDisplay)}</span></div>
         </div>
         <div class="actions">
+          ${k.tag === "AUD" ? `<button class="btn primary" onclick="playSong('${f.id}')">▶ 播放</button>` : ""}
           ${canPreview ? `<button class="btn" onclick="preview('${f.id}','${k.tag}')">预览</button>` : ""}
+          <button class="btn" onclick="renameFile('${f.id}')">改名</button>
           <button class="btn primary" onclick="copyLink('${f.id}')">复制链接</button>
           <a href="/f/${f.id}?dl=1"><button class="btn">下载</button></a>
           ${f.password
@@ -317,12 +323,33 @@ async function renderHome(url?: URL): Promise<Response> {
         <div class="big">[ EMPTY ]</div>
         <div>这里还没有文件</div>
       </div>` : `
+      <div class="pwrow" style="flex-wrap:wrap">
+        <span>[OPS]</span>
+        <select class="btn" onchange="location.href='/?folder=${encodeURIComponent(curFolder)}&q=${encodeURIComponent(query)}&sort='+this.value">
+          <option value="time" ${sort === "time" ? "selected" : ""}>按时间</option>
+          <option value="name" ${sort === "name" ? "selected" : ""}>按名字</option>
+          <option value="size" ${sort === "size" ? "selected" : ""}>按大小</option>
+        </select>
+        <button class="btn" onclick="selectAll()">全选</button>
+        <select class="btn" onchange="batchMove(this.value);this.value=''"><option value="">选中移动到…</option><option value="__root__">根目录</option>${folderNames.map((n) => `<option value="${esc(n)}">${esc(n)}</option>`).join("")}</select>
+        <button class="btn danger" onclick="batchDelete()">删除选中</button>
+        ${curFolder ? `<button class="btn" onclick="renameFolder()">文件夹改名</button><button class="btn danger" onclick="deleteFolder()">删除文件夹</button>` : ""}
+      </div>
       <div class="list-title">ls ./files${curFolder ? "/" + esc(curFolder) : ""}${query ? " | grep " + esc(query) : ""} — 共 ${files.length} 个文件</div>
       ${cards}`}
 
       <footer>// 知道链接的人都能上传和下载，别把网址到处公开<br>// 免费档每月下载流量 10GB，超了当月暂停、下月恢复</footer>
     </div>
   </div>
+</div>
+<div id="player" style="display:none;position:fixed;left:0;right:0;bottom:0;z-index:65;background:#0a0f16;border-top:1px solid #1c2b3a;padding:10px 16px;align-items:center;gap:12px;flex-wrap:wrap">
+  <span id="p-title" style="color:#00ff9d;font-size:13px;max-width:40vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></span>
+  <button class="btn" onclick="stepSong(-1)">⏮</button>
+  <button class="btn" onclick="togglePlay()" id="p-toggle">⏸</button>
+  <button class="btn" onclick="stepSong(1)">⏭</button>
+  <button class="btn" onclick="toggleShuffle()" id="p-shuffle">顺序</button>
+  <audio id="p-audio" controls style="flex:1;min-width:200px;height:36px"></audio>
+  <button class="btn" onclick="closePlayer()">×</button>
 </div>
 <div id="toast"></div>
 <div id="preview" class="pv-overlay" style="display:none">
@@ -337,6 +364,8 @@ async function renderHome(url?: URL): Promise<Response> {
 </div>
 <script>
   const CUR_FOLDER = ${JSON.stringify(curFolder)};
+  const PLAYLIST = ${JSON.stringify(files.filter((f) => fileKind(f.name).tag === "AUD" && !f.password).map((f) => ({ id: f.id, name: f.name })))};
+  const EXISTING = new Set(${JSON.stringify(allFiles.map((f) => f.name))});
   const drop = document.getElementById('drop');
   const input = document.getElementById('file');
   const toast = document.getElementById('toast');
@@ -356,13 +385,15 @@ async function renderHome(url?: URL): Promise<Response> {
   drop.addEventListener('drop', (e) => { e.preventDefault(); drop.classList.remove('over'); if (e.dataTransfer.files.length) uploadMany([...e.dataTransfer.files]); });
   input.addEventListener('change', () => { if (input.files.length) uploadMany([...input.files]); });
   async function uploadMany(files) {
-    let ok = 0, fail = 0;
+    let ok = 0, fail = 0, dup = 0;
     for (let i = 0; i < files.length; i++) {
+      if (EXISTING.has(files[i].name)) { dup++; continue; }
+      EXISTING.add(files[i].name);
       pname.textContent = '> (' + (i + 1) + '/' + files.length + ') ' + files[i].name;
       try { await upload(files[i], true); ok++; } catch (e) { fail++; }
     }
     progress.style.display = 'none';
-    showToast('[OK] 批量上传完成：成功 ' + ok + ' 个' + (fail ? '，失败 ' + fail + ' 个' : ''));
+    showToast('[OK] 批量上传完成：成功 ' + ok + ' 个' + (dup ? '，重名跳过 ' + dup + ' 个' : '') + (fail ? '，失败 ' + fail + ' 个' : ''));
     setTimeout(() => location.reload(), 800);
   }
   async function upload(file, batch) {
@@ -440,6 +471,75 @@ async function renderHome(url?: URL): Promise<Response> {
     const r = await fetch('/move/' + id, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ folder: folder.trim() }) });
     if (r.ok) { showToast('[OK] 已移动'); setTimeout(() => location.reload(), 400); }
     else showToast('[ERROR] 移动失败');
+  }
+  let pIdx = -1, pShuffle = false;
+  const pAudio = document.getElementById('p-audio');
+  function playSong(id) {
+    pIdx = PLAYLIST.findIndex((x) => x.id === id);
+    if (pIdx < 0) { showToast('[ERROR] 这首有密码，不能连播'); return; }
+    startSong();
+  }
+  function startSong() {
+    const song = PLAYLIST[pIdx];
+    document.getElementById('player').style.display = 'flex';
+    document.getElementById('p-title').textContent = '♪ ' + song.name;
+    pAudio.src = '/view/' + song.id;
+    pAudio.play();
+    document.getElementById('p-toggle').textContent = '⏸';
+  }
+  function stepSong(d) {
+    if (!PLAYLIST.length) return;
+    pIdx = pShuffle ? Math.floor(Math.random() * PLAYLIST.length) : (pIdx + d + PLAYLIST.length) % PLAYLIST.length;
+    startSong();
+  }
+  function togglePlay() {
+    if (pAudio.paused) { pAudio.play(); document.getElementById('p-toggle').textContent = '⏸'; }
+    else { pAudio.pause(); document.getElementById('p-toggle').textContent = '▶'; }
+  }
+  function toggleShuffle() {
+    pShuffle = !pShuffle;
+    document.getElementById('p-shuffle').textContent = pShuffle ? '随机' : '顺序';
+  }
+  function closePlayer() { pAudio.pause(); document.getElementById('player').style.display = 'none'; }
+  pAudio.addEventListener('ended', () => stepSong(1));
+  function selectedIds() { return [...document.querySelectorAll('.sel:checked')].map((x) => x.value); }
+  function selectAll() { document.querySelectorAll('.sel').forEach((x) => x.checked = true); }
+  async function batchMove(folder) {
+    const ids = selectedIds();
+    if (!folder || !ids.length) { if (!ids.length) showToast('[ERROR] 先勾选文件'); return; }
+    if (folder === '__root__') folder = '';
+    const r = await fetch('/batch', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ids, action: 'move', folder }) });
+    if (r.ok) { showToast('[OK] 已移动 ' + ids.length + ' 个'); setTimeout(() => location.reload(), 500); }
+    else showToast('[ERROR] 移动失败');
+  }
+  async function batchDelete() {
+    const ids = selectedIds();
+    if (!ids.length) { showToast('[ERROR] 先勾选文件'); return; }
+    if (!confirm('删除选中的 ' + ids.length + ' 个文件？')) return;
+    const r = await fetch('/batch', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ids, action: 'delete' }) });
+    if (r.ok) { showToast('[OK] 已删除 ' + ids.length + ' 个'); setTimeout(() => location.reload(), 500); }
+    else showToast('[ERROR] 删除失败');
+  }
+  async function renameFile(id) {
+    const card = document.querySelector('[data-id="' + id + '"] .fname');
+    const name = prompt('新文件名：', card ? card.textContent : '');
+    if (!name || !name.trim()) return;
+    const r = await fetch('/rename/' + id, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name: name.trim() }) });
+    if (r.ok) { showToast('[OK] 已改名'); setTimeout(() => location.reload(), 500); }
+    else showToast('[ERROR] 改名失败');
+  }
+  async function renameFolder() {
+    const name = prompt('文件夹新名字：', CUR_FOLDER);
+    if (!name || !name.trim() || name.trim() === CUR_FOLDER) return;
+    const r = await fetch('/folders/rename', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ from: CUR_FOLDER, to: name.trim() }) });
+    if (r.ok) location.href = '/?folder=' + encodeURIComponent(name.trim());
+    else showToast('[ERROR] 改名失败');
+  }
+  async function deleteFolder() {
+    if (!confirm('删除文件夹「' + CUR_FOLDER + '」？里面的文件会移回根目录')) return;
+    const r = await fetch('/folders/delete', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name: CUR_FOLDER }) });
+    if (r.ok) location.href = '/';
+    else showToast('[ERROR] 删除失败');
   }
   function copyLink(id) {
     const url = location.origin + '/f/' + id;
@@ -897,6 +997,48 @@ Bun.serve({
         if (folder) await sql`INSERT INTO folders (name) VALUES (${folder}) ON CONFLICT DO NOTHING`;
         const rows = (await sql`UPDATE file_meta SET folder = ${folder} WHERE id = ${url.pathname.slice(6)} RETURNING id`) as { id: string }[];
         if (rows.length === 0) return Response.json({ error: "文件不存在" }, { status: 404 });
+        return Response.json({ ok: true });
+      }
+      if (req.method === "POST" && url.pathname === "/batch") {
+        if (!isAuthed(req)) return Response.json({ error: "需要先登录" }, { status: 401 });
+        const body = (await req.json().catch(() => ({}))) as { ids?: string[]; action?: string; folder?: string };
+        const ids = (body.ids ?? []).filter((x) => typeof x === "string").slice(0, 500);
+        if (!ids.length) return Response.json({ error: "没选文件" }, { status: 400 });
+        if (body.action === "move") {
+          const folder = (body.folder ?? "").trim().slice(0, 60);
+          if (folder) await sql`INSERT INTO folders (name) VALUES (${folder}) ON CONFLICT DO NOTHING`;
+          for (const id of ids) await sql`UPDATE file_meta SET folder = ${folder} WHERE id = ${id}`;
+        } else if (body.action === "delete") {
+          for (const id of ids) { await sql`DELETE FROM file_meta WHERE id = ${id}`; await s3.delete(id); }
+        } else return Response.json({ error: "未知操作" }, { status: 400 });
+        return Response.json({ ok: true, count: ids.length });
+      }
+      if (req.method === "POST" && url.pathname.startsWith("/rename/")) {
+        if (!isAuthed(req)) return Response.json({ error: "需要先登录" }, { status: 401 });
+        const body = (await req.json().catch(() => ({}))) as { name?: string };
+        const name = (body.name ?? "").trim().slice(0, 200);
+        if (!name) return Response.json({ error: "缺少文件名" }, { status: 400 });
+        const rows = (await sql`UPDATE file_meta SET name = ${name} WHERE id = ${url.pathname.slice(8)} RETURNING id`) as { id: string }[];
+        if (rows.length === 0) return Response.json({ error: "文件不存在" }, { status: 404 });
+        return Response.json({ ok: true });
+      }
+      if (req.method === "POST" && url.pathname === "/folders/rename") {
+        if (!isAuthed(req)) return Response.json({ error: "需要先登录" }, { status: 401 });
+        const body = (await req.json().catch(() => ({}))) as { from?: string; to?: string };
+        const from = (body.from ?? "").trim(), to = (body.to ?? "").trim().slice(0, 60);
+        if (!from || !to) return Response.json({ error: "缺少名字" }, { status: 400 });
+        await sql`INSERT INTO folders (name) VALUES (${to}) ON CONFLICT DO NOTHING`;
+        await sql`UPDATE file_meta SET folder = ${to} WHERE folder = ${from}`;
+        await sql`DELETE FROM folders WHERE name = ${from}`;
+        return Response.json({ ok: true });
+      }
+      if (req.method === "POST" && url.pathname === "/folders/delete") {
+        if (!isAuthed(req)) return Response.json({ error: "需要先登录" }, { status: 401 });
+        const body = (await req.json().catch(() => ({}))) as { name?: string };
+        const name = (body.name ?? "").trim();
+        if (!name) return Response.json({ error: "缺少名字" }, { status: 400 });
+        await sql`UPDATE file_meta SET folder = '' WHERE folder = ${name}`;
+        await sql`DELETE FROM folders WHERE name = ${name}`;
         return Response.json({ ok: true });
       }
       if (req.method === "POST" && url.pathname.startsWith("/delete/")) {
