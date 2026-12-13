@@ -26,6 +26,9 @@ await sql`
 `;
 // 分享密码：每个文件单独设，在文件卡片上改；存明文方便点小眼睛查看（旧版存的哈希也认）
 await sql`ALTER TABLE file_meta ADD COLUMN IF NOT EXISTS password TEXT`;
+// 文件夹：文件归属列 + 空文件夹表（文件夹只是分类，不动文件本体）
+await sql`ALTER TABLE file_meta ADD COLUMN IF NOT EXISTS folder TEXT NOT NULL DEFAULT ''`;
+await sql`CREATE TABLE IF NOT EXISTS folders (name TEXT PRIMARY KEY)`;
 
 function hashPassword(pw: string): string {
   return new Bun.CryptoHasher("sha256").update(pw).digest("hex");
@@ -87,18 +90,23 @@ function fileKind(name: string): { tag: string; cls: string } {
   return { tag: "BIN", cls: "gen" };
 }
 
-type FileRow = { id: string; name: string; mime: string; size: number; created_at: string; password: string | null };
+type FileRow = { id: string; name: string; mime: string; size: number; created_at: string; password: string | null; folder: string };
 
 async function listFiles(): Promise<FileRow[]> {
   return (await sql`
-    SELECT id, name, mime, size, created_at, password FROM file_meta ORDER BY created_at DESC
+    SELECT id, name, mime, size, created_at, password, folder FROM file_meta ORDER BY created_at DESC
   `) as FileRow[];
 }
 
 async function renderHome(url?: URL): Promise<Response> {
   const pwErr = url?.searchParams.has("pwerr") ?? false;
-  const files = await listFiles();
-  const total = files.reduce((s, f) => s + Number(f.size), 0);
+  const curFolder = url?.searchParams.get("folder") ?? "";
+  const query = (url?.searchParams.get("q") ?? "").trim().toLowerCase();
+  const allFiles = await listFiles();
+  const folderRows = (await sql`SELECT name FROM folders ORDER BY name`) as { name: string }[];
+  const folderNames = [...new Set([...folderRows.map((r) => r.name), ...allFiles.map((f) => f.folder).filter(Boolean)])].sort();
+  const files = allFiles.filter((f) => (query ? f.name.toLowerCase().includes(query) : (f.folder || "") === curFolder));
+  const total = allFiles.reduce((s, f) => s + Number(f.size), 0);
   // 每个方块约 500MB，最多 20 格（约 10GB），只做视觉参考
   const blocks = Math.min(20, Math.round(total / (500 * 1024 * 1024)));
   const asciiBar = "█".repeat(blocks) + "░".repeat(20 - blocks);
@@ -123,6 +131,7 @@ async function renderHome(url?: URL): Promise<Response> {
           ${f.password
             ? `<button class="btn" onclick="togglePw('${f.id}')" title="查看密码">👁</button><button class="btn" onclick="setFilePassword('${f.id}', true)">改密码</button>`
             : `<button class="btn" onclick="setFilePassword('${f.id}', false)">设密码</button>`}
+          <button class="btn" onclick="moveFile('${f.id}')">移动</button>
           <form method="post" action="/delete/${f.id}" style="display:inline" onsubmit="return confirm('删除这个文件？')">
             <button class="btn danger" type="submit">删除</button>
           </form>
@@ -265,7 +274,7 @@ async function renderHome(url?: URL): Promise<Response> {
       <div class="tagline">// 上传文件生成分享链接，别人点开就能下载</div>
 
       <div class="usage">
-        <div class="usage-top"><span>[STORAGE] 桶存储</span><span>已用 <b>${fmtSize(total)}</b> · 共 ${files.length} 个文件</span></div>
+        <div class="usage-top"><span>[STORAGE] 桶存储</span><span>已用 <b>${fmtSize(total)}</b> · 共 ${allFiles.length} 个文件</span></div>
         <div class="ascii">[${asciiBar}]</div>
       </div>
 
@@ -293,12 +302,22 @@ async function renderHome(url?: URL): Promise<Response> {
         <div id="pfill-wrap"><div id="pfill"></div></div>
       </div>
 
+      <div class="pwrow" style="flex-wrap:wrap">
+        <span>[DIR]</span>
+        <a href="/"><button class="btn ${curFolder === "" && !query ? "primary" : ""}">根目录</button></a>
+        ${folderNames.map((n) => `<a href="/?folder=${encodeURIComponent(n)}"><button class="btn ${curFolder === n ? "primary" : ""}">📁 ${esc(n)}</button></a>`).join("")}
+        <button class="btn" onclick="newFolder()">+ 新建文件夹</button>
+        <form method="get" action="/" style="display:flex;gap:8px;flex:1;min-width:180px">
+          <input name="q" value="${esc(query)}" placeholder="搜索文件名…">
+          <button class="btn" type="submit">搜索</button>
+        </form>
+      </div>
       ${files.length === 0 ? `
       <div class="empty">
         <div class="big">[ EMPTY ]</div>
-        <div>还没有文件，先上传一个试试</div>
+        <div>这里还没有文件</div>
       </div>` : `
-      <div class="list-title">ls ./files — 共 ${files.length} 个文件</div>
+      <div class="list-title">ls ./files${curFolder ? "/" + esc(curFolder) : ""}${query ? " | grep " + esc(query) : ""} — 共 ${files.length} 个文件</div>
       ${cards}`}
 
       <footer>// 知道链接的人都能上传和下载，别把网址到处公开<br>// 免费档每月下载流量 10GB，超了当月暂停、下月恢复</footer>
@@ -317,6 +336,7 @@ async function renderHome(url?: URL): Promise<Response> {
   </div>
 </div>
 <script>
+  const CUR_FOLDER = ${JSON.stringify(curFolder)};
   const drop = document.getElementById('drop');
   const input = document.getElementById('file');
   const toast = document.getElementById('toast');
@@ -343,11 +363,11 @@ async function renderHome(url?: URL): Promise<Response> {
     pfill.style.width = '0%';
     try {
       // 直传桶：先向服务器要临时通行证，再把文件直接传进桶，绕开平台 60 秒限制
-      const r = await fetch('/upload-url', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name: file.name, type: file.type, size: file.size }) });
+      const r = await fetch('/upload-url', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name: file.name, type: file.type, size: file.size, folder: CUR_FOLDER }) });
       if (!r.ok) throw new Error('url');
       const { id, url } = await r.json();
       await putDirect(url, file);
-      const c = await fetch('/complete', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id, name: file.name, type: file.type, size: file.size }) });
+      const c = await fetch('/complete', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id, name: file.name, type: file.type, size: file.size, folder: CUR_FOLDER }) });
       if (!c.ok) throw new Error('complete');
       progress.style.display = 'none';
       showToast('[OK] 上传成功');
@@ -375,6 +395,7 @@ async function renderHome(url?: URL): Promise<Response> {
     xhr.open('POST', '/upload');
     xhr.setRequestHeader('x-file-name', encodeURIComponent(file.name));
     xhr.setRequestHeader('x-file-type', file.type || 'application/octet-stream');
+    xhr.setRequestHeader('x-folder', encodeURIComponent(CUR_FOLDER));
     xhr.upload.onprogress = (e) => {
       if (e.lengthComputable) pfill.style.width = Math.round(e.loaded / e.total * 100) + '%';
     };
@@ -391,6 +412,20 @@ async function renderHome(url?: URL): Promise<Response> {
     };
     xhr.onerror = () => { progress.style.display = 'none'; showToast('[ERROR] 上传失败，检查网络后重试'); };
     xhr.send(file);
+  }
+  async function newFolder() {
+    const name = prompt('文件夹名字：');
+    if (!name || !name.trim()) return;
+    const r = await fetch('/folders', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name: name.trim() }) });
+    if (r.ok) location.href = '/?folder=' + encodeURIComponent(name.trim());
+    else showToast('[ERROR] 创建失败');
+  }
+  async function moveFile(id) {
+    const folder = prompt('移动到文件夹（留空 = 根目录）：', CUR_FOLDER);
+    if (folder === null) return;
+    const r = await fetch('/move/' + id, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ folder: folder.trim() }) });
+    if (r.ok) { showToast('[OK] 已移动'); setTimeout(() => location.reload(), 400); }
+    else showToast('[ERROR] 移动失败');
   }
   function copyLink(id) {
     const url = location.origin + '/f/' + id;
@@ -503,9 +538,11 @@ async function handleUpload(req: Request): Promise<Response> {
   if (!(await s3.file(id).exists())) {
     return Response.json({ error: "文件保存失败，请重试" }, { status: 500 });
   }
+  const folder = decodeURIComponent(req.headers.get("x-folder") || "");
+  if (folder) await sql`INSERT INTO folders (name) VALUES (${folder}) ON CONFLICT DO NOTHING`;
   await sql`
-    INSERT INTO file_meta (id, name, mime, size)
-    VALUES (${id}, ${name}, ${mime}, ${size})
+    INSERT INTO file_meta (id, name, mime, size, folder)
+    VALUES (${id}, ${name}, ${mime}, ${size}, ${folder})
   `;
   return Response.json({ id, url: "/f/" + id });
 }
@@ -525,14 +562,16 @@ async function handleUploadUrl(req: Request): Promise<Response> {
 
 // 直传完成后浏览器回来登记：确认文件真的在桶里，再把信息写进数据库
 async function handleComplete(req: Request): Promise<Response> {
-  const body = (await req.json()) as { id?: string; name?: string; type?: string; size?: number };
+  const body = (await req.json()) as { id?: string; name?: string; type?: string; size?: number; folder?: string };
   const id = (body.id ?? "").trim();
   const name = (body.name ?? "").trim();
   if (!id || !name) return Response.json({ error: "缺少文件信息" }, { status: 400 });
   const obj = s3.file(id);
   if (!(await obj.exists())) return Response.json({ error: "文件还没传完" }, { status: 400 });
   const size = obj.size > 0 ? obj.size : Number(body.size ?? 0);
-  await sql`INSERT INTO file_meta (id, name, mime, size) VALUES (${id}, ${name}, ${body.type || "application/octet-stream"}, ${size})`;
+  const folder = (body.folder ?? "").trim();
+  if (folder) await sql`INSERT INTO folders (name) VALUES (${folder}) ON CONFLICT DO NOTHING`;
+  await sql`INSERT INTO file_meta (id, name, mime, size, folder) VALUES (${id}, ${name}, ${body.type || "application/octet-stream"}, ${size}, ${folder})`;
   return Response.json({ id, url: `/f/${id}` });
 }
 
@@ -829,6 +868,23 @@ Bun.serve({
       if (req.method === "POST" && url.pathname.startsWith("/unlock/")) return await handleUnlock(url.pathname.slice(8), req);
       if (req.method === "GET" && url.pathname.startsWith("/f/")) return await handleDownload(url.pathname.slice(3), req, false);
       if (req.method === "GET" && url.pathname.startsWith("/view/")) return await handleDownload(url.pathname.slice(6), req, true);
+      if (req.method === "POST" && url.pathname === "/folders") {
+        if (!isAuthed(req)) return Response.json({ error: "需要先登录" }, { status: 401 });
+        const body = (await req.json().catch(() => ({}))) as { name?: string };
+        const name = (body.name ?? "").trim().slice(0, 60);
+        if (!name) return Response.json({ error: "缺少文件夹名" }, { status: 400 });
+        await sql`INSERT INTO folders (name) VALUES (${name}) ON CONFLICT DO NOTHING`;
+        return Response.json({ ok: true });
+      }
+      if (req.method === "POST" && url.pathname.startsWith("/move/")) {
+        if (!isAuthed(req)) return Response.json({ error: "需要先登录" }, { status: 401 });
+        const body = (await req.json().catch(() => ({}))) as { folder?: string };
+        const folder = (body.folder ?? "").trim().slice(0, 60);
+        if (folder) await sql`INSERT INTO folders (name) VALUES (${folder}) ON CONFLICT DO NOTHING`;
+        const rows = (await sql`UPDATE file_meta SET folder = ${folder} WHERE id = ${url.pathname.slice(6)} RETURNING id`) as { id: string }[];
+        if (rows.length === 0) return Response.json({ error: "文件不存在" }, { status: 404 });
+        return Response.json({ ok: true });
+      }
       if (req.method === "POST" && url.pathname.startsWith("/delete/")) {
         if (!isAuthed(req)) return Response.json({ error: "需要先登录" }, { status: 401 });
         const id = url.pathname.slice(8);
