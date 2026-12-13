@@ -131,7 +131,7 @@ async function renderHome(url?: URL): Promise<Response> {
           ${f.password
             ? `<button class="btn" onclick="togglePw('${f.id}')" title="查看密码">👁</button><button class="btn" onclick="setFilePassword('${f.id}', true)">改密码</button>`
             : `<button class="btn" onclick="setFilePassword('${f.id}', false)">设密码</button>`}
-          <button class="btn" onclick="moveFile('${f.id}')">移动</button>
+          <select class="btn" onchange="moveFile('${f.id}', this.value)"><option value="">移动到…</option><option value="__root__">根目录</option>${folderNames.map((n) => `<option value="${esc(n)}">${esc(n)}</option>`).join("")}</select>
           <form method="post" action="/delete/${f.id}" style="display:inline" onsubmit="return confirm('删除这个文件？')">
             <button class="btn danger" type="submit">删除</button>
           </form>
@@ -306,7 +306,7 @@ async function renderHome(url?: URL): Promise<Response> {
         <span>[DIR]</span>
         <a href="/"><button class="btn ${curFolder === "" && !query ? "primary" : ""}">根目录</button></a>
         ${folderNames.map((n) => `<a href="/?folder=${encodeURIComponent(n)}"><button class="btn ${curFolder === n ? "primary" : ""}">📁 ${esc(n)}</button></a>`).join("")}
-        <button class="btn" onclick="newFolder()">+ 新建文件夹</button>
+        <input id="newfolder" placeholder="新文件夹名" style="max-width:130px"><button class="btn" onclick="newFolder()">+ 新建文件夹</button>
         <form method="get" action="/" style="display:flex;gap:8px;flex:1;min-width:180px">
           <input name="q" value="${esc(query)}" placeholder="搜索文件名…">
           <button class="btn" type="submit">搜索</button>
@@ -414,15 +414,15 @@ async function renderHome(url?: URL): Promise<Response> {
     xhr.send(file);
   }
   async function newFolder() {
-    const name = prompt('文件夹名字：');
-    if (!name || !name.trim()) return;
+    const name = document.getElementById('newfolder').value;
+    if (!name || !name.trim()) { showToast('[ERROR] 先填文件夹名'); return; }
     const r = await fetch('/folders', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name: name.trim() }) });
     if (r.ok) location.href = '/?folder=' + encodeURIComponent(name.trim());
     else showToast('[ERROR] 创建失败');
   }
-  async function moveFile(id) {
-    const folder = prompt('移动到文件夹（留空 = 根目录）：', CUR_FOLDER);
-    if (folder === null) return;
+  async function moveFile(id, folder) {
+    if (!folder) return;
+    if (folder === '__root__') folder = '';
     const r = await fetch('/move/' + id, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ folder: folder.trim() }) });
     if (r.ok) { showToast('[OK] 已移动'); setTimeout(() => location.reload(), 400); }
     else showToast('[ERROR] 移动失败');
