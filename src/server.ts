@@ -138,9 +138,7 @@ async function renderHome(url?: URL): Promise<Response> {
             ? `<button class="btn" onclick="togglePw('${f.id}')" title="查看密码">👁</button><button class="btn" onclick="setFilePassword('${f.id}', true)">改密码</button>`
             : `<button class="btn" onclick="setFilePassword('${f.id}', false)">设密码</button>`}
           <select class="btn" onchange="moveFile('${f.id}', this.value)"><option value="">移动到…</option><option value="__root__">根目录</option>${folderNames.map((n) => `<option value="${esc(n)}">${esc(n)}</option>`).join("")}</select>
-          <form method="post" action="/delete/${f.id}" style="display:inline" onsubmit="return confirm('删除这个文件？')">
-            <button class="btn danger" type="submit">删除</button>
-          </form>
+          <button class="btn danger" onclick="deleteOne('${f.id}')">删除</button>
         </div>
       </div>`;
     })
@@ -349,6 +347,19 @@ async function renderHome(url?: URL): Promise<Response> {
   <audio id="p-audio" controls style="flex:1;min-width:200px;height:36px"></audio>
   <button class="btn" onclick="closePlayer()">×</button>
 </div>
+<div id="modal" class="pv-overlay" style="display:none">
+  <div class="pv-win" style="width:min(420px,100%)">
+    <div class="term-bar"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span><span class="term-title">confirm</span></div>
+    <div style="padding:20px 22px">
+      <div id="modal-msg" style="font-size:14px;margin-bottom:14px;word-break:break-all"></div>
+      <input id="modal-input" style="display:none;width:100%;background:#04070b;border:1px solid var(--line);border-radius:6px;color:var(--text);padding:9px 12px;font:inherit;outline:none;margin-bottom:14px">
+      <div style="display:flex;gap:10px;justify-content:flex-end">
+        <button class="btn" id="modal-cancel">取消</button>
+        <button class="btn primary" id="modal-ok">确定</button>
+      </div>
+    </div>
+  </div>
+</div>
 <div id="toast"></div>
 <div id="preview" class="pv-overlay" style="display:none">
   <div class="pv-win">
@@ -516,28 +527,28 @@ async function renderHome(url?: URL): Promise<Response> {
   async function batchDelete() {
     const ids = selectedIds();
     if (!ids.length) { showToast('[ERROR] 先勾选文件'); return; }
-    if (!confirm('删除选中的 ' + ids.length + ' 个文件？')) return;
+    if (!(await askConfirm('删除选中的 ' + ids.length + ' 个文件？'))) return;
     const r = await fetch('/batch', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ids, action: 'delete' }) });
     if (r.ok) { showToast('[OK] 已删除 ' + ids.length + ' 个'); setTimeout(() => refreshList(), 500); }
     else showToast('[ERROR] 删除失败');
   }
   async function renameFile(id) {
     const card = document.querySelector('[data-id="' + id + '"] .fname');
-    const name = prompt('新文件名：', card ? card.textContent : '');
+    const name = await askPrompt('新文件名：', card ? card.textContent : '');
     if (!name || !name.trim()) return;
     const r = await fetch('/rename/' + id, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name: name.trim() }) });
     if (r.ok) { showToast('[OK] 已改名'); setTimeout(() => refreshList(), 500); }
     else showToast('[ERROR] 改名失败');
   }
   async function renameFolder() {
-    const name = prompt('文件夹新名字：', CUR_FOLDER);
+    const name = await askPrompt('文件夹新名字：', CUR_FOLDER);
     if (!name || !name.trim() || name.trim() === CUR_FOLDER) return;
     const r = await fetch('/folders/rename', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ from: CUR_FOLDER, to: name.trim() }) });
     if (r.ok) switchFolder(null, '/?folder=' + encodeURIComponent(name.trim()));
     else showToast('[ERROR] 改名失败');
   }
   async function deleteFolder() {
-    if (!confirm('删除文件夹「' + CUR_FOLDER + '」？里面的文件会移回根目录')) return;
+    if (!(await askConfirm('删除文件夹「' + CUR_FOLDER + '」？里面的文件会移回根目录'))) return;
     const r = await fetch('/folders/delete', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name: CUR_FOLDER }) });
     if (r.ok) switchFolder(null, '/');
     else showToast('[ERROR] 删除失败');
@@ -569,11 +580,44 @@ async function renderHome(url?: URL): Promise<Response> {
   async function batchPassword() {
     const ids = selectedIds();
     if (!ids.length) { showToast('[ERROR] 先勾选文件'); return; }
-    const pw = prompt('给选中的 ' + ids.length + ' 个文件设分享密码（留空 = 取消密码）：');
+    const pw = await askPrompt('给选中的 ' + ids.length + ' 个文件设分享密码（留空 = 取消密码）：');
     if (pw === null) return;
     const r = await fetch('/batch', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ids, action: 'password', password: pw.trim() }) });
     if (r.ok) { showToast('[OK] 已给 ' + ids.length + ' 个文件设密码'); setTimeout(() => refreshList(), 500); }
     else showToast('[ERROR] 设密码失败');
+  }
+  let modalResolve = null;
+  function showModal(msg, withInput, def) {
+    return new Promise((resolve) => {
+      modalResolve = resolve;
+      document.getElementById('modal-msg').textContent = msg;
+      const input = document.getElementById('modal-input');
+      input.style.display = withInput ? 'block' : 'none';
+      input.value = def || '';
+      document.getElementById('modal').style.display = 'flex';
+      if (withInput) input.focus();
+    });
+  }
+  function closeModal(val) {
+    document.getElementById('modal').style.display = 'none';
+    if (modalResolve) modalResolve(val);
+    modalResolve = null;
+  }
+  document.getElementById('modal-ok').addEventListener('click', () => {
+    const input = document.getElementById('modal-input');
+    closeModal(input.style.display === 'none' ? true : input.value);
+  });
+  document.getElementById('modal-cancel').addEventListener('click', () => closeModal(null));
+  document.getElementById('modal-input').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') document.getElementById('modal-ok').click();
+  });
+  async function askConfirm(msg) { return (await showModal(msg, false)) === true; }
+  async function askPrompt(msg, def) { return await showModal(msg, true, def); }
+  async function deleteOne(id) {
+    if (!(await askConfirm('删除这个文件？'))) return;
+    const r = await fetch('/batch', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ids: [id], action: 'delete' }) });
+    if (r.ok) { showToast('[OK] 已删除'); setTimeout(() => refreshList(), 400); }
+    else showToast('[ERROR] 删除失败');
   }
   function copyLink(id) {
     const url = location.origin + '/f/' + id;
@@ -584,7 +628,7 @@ async function renderHome(url?: URL): Promise<Response> {
     el.style.display = el.style.display === 'none' ? 'inline' : 'none';
   }
   async function setFilePassword(id, has) {
-    const pw = prompt(has ? '输入新密码（留空 = 取消密码）：' : '给这个文件设置分享密码：');
+    const pw = await askPrompt(has ? '输入新密码（留空 = 取消密码）：' : '给这个文件设置分享密码：');
     if (pw === null) return;
     const r = await fetch('/set-file-password/' + id, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ password: pw }) });
     if (r.ok) { showToast('[OK] 密码已更新'); setTimeout(() => refreshList(), 500); }
