@@ -319,11 +319,6 @@ async function renderHome(url?: URL): Promise<Response> {
           <button class="btn" type="submit">搜索</button>
         </form>
       </div>
-      ${files.length === 0 ? `
-      <div class="empty">
-        <div class="big">[ EMPTY ]</div>
-        <div>这里还没有文件</div>
-      </div>` : `
       <div class="pwrow" style="flex-wrap:wrap">
         <span>[OPS]</span>
         <select class="btn" onchange="switchFolder(null,'/?folder=${encodeURIComponent(curFolder)}&q=${encodeURIComponent(query)}&sort='+this.value)">
@@ -338,7 +333,7 @@ async function renderHome(url?: URL): Promise<Response> {
         ${curFolder ? `<button class="btn" onclick="renameFolder()">文件夹改名</button><button class="btn danger" onclick="deleteFolder()">删除文件夹</button>` : ""}
       </div>
       <div class="list-title">ls ./files${curFolder ? "/" + esc(curFolder) : ""}${query ? " | grep " + esc(query) : ""} — 共 ${files.length} 个文件</div>
-      ${cards}`}
+      ${files.length === 0 ? `<div class="empty"><div class="big">[ EMPTY ]</div><div>这里还没有文件</div></div>` : cards}
       <script type="application/json" id="page-data">${JSON.stringify({ folder: curFolder, playlist: files.filter((f) => fileKind(f.name).tag === "AUD" && !f.password).map((f) => ({ id: f.id, name: f.name })), existing: allFiles.map((f) => f.name) }).replace(/</g, "\\u003c")}</script>
       </div>
       <footer>// 知道链接的人都能上传和下载，别把网址到处公开<br>// 免费档每月下载流量 10GB，超了当月暂停、下月恢复</footer>
