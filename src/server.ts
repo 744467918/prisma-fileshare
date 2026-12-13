@@ -504,7 +504,7 @@ async function renderHome(url?: URL): Promise<Response> {
   function closePlayer() { pAudio.pause(); document.getElementById('player').style.display = 'none'; }
   pAudio.addEventListener('ended', () => stepSong(1));
   function selectedIds() { return [...document.querySelectorAll('.sel:checked')].map((x) => x.value); }
-  function selectAll() { document.querySelectorAll('.sel').forEach((x) => x.checked = true); }
+  function selectAll() { const boxes = [...document.querySelectorAll('.sel')]; const target = !boxes.every((x) => x.checked); boxes.forEach((x) => x.checked = target); }
   async function batchMove(folder) {
     const ids = selectedIds();
     if (!folder || !ids.length) { if (!ids.length) showToast('[ERROR] 先勾选文件'); return; }
